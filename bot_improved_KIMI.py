@@ -763,24 +763,13 @@ async def batch_watcher(app):
 # -----------------------------
 # Error Handler
 # -----------------------------
-async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    logger.error(f"Update {update} caused error {context.error}")
-
-    if update and update.message:
-        try:
-            await update.message.reply_text("⚠️ An error occurred. Please try again.")
-        except:
-            pass
+async def _watch_batches(context: ContextTypes.DEFAULT_TYPE):
+    await batch_watcher(context.application)
 
 
-# -----------------------------
-# Post Init
-# -----------------------------
 async def post_init(app):
-    # Load saved config
     state.load_config()
 
-    # Set commands
     commands = [
         BotCommand("start", "Show bot status & menu"),
         BotCommand("help", "Show help"),
@@ -800,22 +789,16 @@ async def post_init(app):
         BotCommand("schedule", "Schedule delayed send"),
         BotCommand("export", "Export stats"),
     ]
-
     await app.bot.set_my_commands(commands)
 
-    # Start batch watcher
-    app.job_queue.run_repeating(
-        lambda ctx: asyncio.create_task(batch_watcher(app)),
-        interval=5,
-        first=5
-    )
+    if app.job_queue:
+        app.job_queue.run_repeating(_watch_batches, interval=5, first=5)
+    else:
+        logger.warning("JobQueue not available; batch_watcher will not run automatically.")
 
     logger.info("✅ Bot initialized with enhanced features")
 
 
-# -----------------------------
-# Main
-# -----------------------------
 def main():
     BOT_TOKEN = os.getenv("BOT_TOKEN")
     if not BOT_TOKEN:
@@ -824,8 +807,6 @@ def main():
     start_health_server()
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
-    # ... existing handlers and post_init ...
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
     # Command handlers
     app.add_handler(CommandHandler("start", start))
@@ -861,7 +842,6 @@ def main():
 
     logger.info("🚀 Bot is now polling with enhanced features...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
-
 
 if __name__ == "__main__":
     main()
