@@ -5,29 +5,39 @@ import random
 import time
 import json
 import hashlib
-from health_server import start_health_server
+from logging.handlers import RotatingFileHandler
 from datetime import datetime, timedelta
 from typing import Optional, Dict, List, Set, Tuple
-from dataclasses import dataclass, asdict
-from telegram import Update, InputMediaVideo, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup
+from dataclasses import dataclass, asdict, field
+
+from health_server import start_health_server
+from telegram import (
+    Update,
+    InputMediaVideo,
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+)
 from telegram.ext import (
-    ApplicationBuilder, CommandHandler, MessageHandler,
-    ContextTypes, filters, CallbackQueryHandler, ConversationHandler
+    ApplicationBuilder,
+    CommandHandler,
+    MessageHandler,
+    ContextTypes,
+    filters,
+    CallbackQueryHandler,
 )
 from telegram.error import TelegramError, RetryAfter, TimedOut
 
 # -----------------------------
 # Logging with Rotation
 # -----------------------------
-from logging.handlers import RotatingFileHandler
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s",
     handlers=[
-        RotatingFileHandler("bot.log", maxBytes=5*1024*1024, backupCount=3),
-        logging.StreamHandler()
-    ]
+        RotatingFileHandler("bot.log", maxBytes=5 * 1024 * 1024, backupCount=3),
+        logging.StreamHandler(),
+    ],
 )
 logger = logging.getLogger(__name__)
 
@@ -61,14 +71,16 @@ class VideoInfo:
     timestamp: float
     checksum: str  # For duplicate detection
 
+
 @dataclass
 class BatchStats:
     total_videos: int = 0
     total_batches: int = 0
     total_photos: int = 0
     rejected_photos: int = 0
-    start_time: float = time.time()
-    last_activity: float = time.time()
+    start_time: float = field(default_factory=time.time)
+    last_activity: float = field(default_factory=time.time)
+
 
 # -----------------------------
 # Global State (Enhanced)
@@ -95,12 +107,12 @@ class BotState:
             "compression_mode": self.compression_mode,
             "FLUSH_TIMEOUT": self.FLUSH_TIMEOUT,
             "ALBUM_SIZE": self.ALBUM_SIZE,
-            "stats": asdict(self.stats)
+            "stats": asdict(self.stats),
         }
 
     def save_config(self):
         try:
-            with open(CONFIG_FILE, 'w') as f:
+            with open(CONFIG_FILE, "w") as f:
                 json.dump(self.to_dict(), f, indent=2)
         except Exception as e:
             logger.error(f"Failed to save config: {e}")
@@ -108,7 +120,7 @@ class BotState:
     def load_config(self):
         try:
             if os.path.exists(CONFIG_FILE):
-                with open(CONFIG_FILE, 'r') as f:
+                with open(CONFIG_FILE, "r") as f:
                     data = json.load(f)
                     self.photo_approval_mode = data.get("photo_approval_mode", False)
                     self.auto_caption_mode = data.get("auto_caption_mode", False)
@@ -121,6 +133,7 @@ class BotState:
         except Exception as e:
             logger.error(f"Failed to load config: {e}")
 
+
 # Initialize global state
 state = BotState()
 
@@ -131,6 +144,7 @@ def generate_checksum(video_info: VideoInfo) -> str:
     """Generate a checksum for duplicate detection"""
     content = f"{video_info.file_size}_{video_info.duration}_{video_info.width}x{video_info.height}"
     return hashlib.md5(content.encode()).hexdigest()
+
 
 def format_size(size_bytes: int) -> str:
     """Format bytes to human readable"""
@@ -143,48 +157,65 @@ def format_size(size_bytes: int) -> str:
     else:
         return f"{size_bytes/1024**3:.2f} GB"
 
+
 def format_duration(seconds: int) -> str:
     """Format seconds to MM:SS"""
     mins = seconds // 60
     secs = seconds % 60
     return f"{mins:02d}:{secs:02d}"
 
+
 # -----------------------------
 # Admin-only decorator (Enhanced)
 # -----------------------------
 def admin_only(func):
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        user_id = update.effective_user.id
+        user = update.effective_user
+        user_id = user.id if user else None
         if user_id not in ADMIN_IDS:
             if update.message:
                 await update.message.reply_text("🔒 This bot is private. Access denied.")
             logger.warning(f"Unauthorized access attempt by {user_id}")
             return
         return await func(update, context)
+
     return wrapper
+
 
 # -----------------------------
 # Keyboard Markups
 # -----------------------------
 def get_main_keyboard():
     keyboard = [
-        [InlineKeyboardButton("📊 Stats", callback_data="stats"),
-         InlineKeyboardButton("⚙️ Settings", callback_data="settings")],
-        [InlineKeyboardButton("🖼️ Photo Mode", callback_data="toggle_photo"),
-         InlineKeyboardButton("📝 Captions", callback_data="toggle_caption")],
-        [InlineKeyboardButton("🚀 Flush Now", callback_data="flush"),
-         InlineKeyboardButton("❓ Help", callback_data="help")]
+        [
+            InlineKeyboardButton("📊 Stats", callback_data="stats"),
+            InlineKeyboardButton("⚙️ Settings", callback_data="settings"),
+        ],
+        [
+            InlineKeyboardButton("🖼️ Photo Mode", callback_data="toggle_photo"),
+            InlineKeyboardButton("📝 Captions", callback_data="toggle_caption"),
+        ],
+        [
+            InlineKeyboardButton("🚀 Flush Now", callback_data="flush"),
+            InlineKeyboardButton("❓ Help", callback_data="help"),
+        ],
     ]
     return InlineKeyboardMarkup(keyboard)
 
+
 def get_settings_keyboard():
     keyboard = [
-        [InlineKeyboardButton("⏱️ Timeout +/-", callback_data="adjust_timeout"),
-         InlineKeyboardButton("📦 Album Size +/-", callback_data="adjust_album")],
-        [InlineKeyboardButton("🗜️ Compression", callback_data="toggle_compression"),
-         InlineKeyboardButton("🔙 Back", callback_data="back_to_main")]
+        [
+            InlineKeyboardButton("⏱️ Timeout +/-", callback_data="adjust_timeout"),
+            InlineKeyboardButton("📦 Album Size +/-", callback_data="adjust_album"),
+        ],
+        [
+            InlineKeyboardButton("🗜️ Compression", callback_data="toggle_compression"),
+            InlineKeyboardButton("🔙 Back", callback_data="back_to_main"),
+        ],
     ]
     return InlineKeyboardMarkup(keyboard)
+
 
 # -----------------------------
 # Commands (Admins only)
@@ -406,13 +437,11 @@ async def schedule_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         minutes = int(context.args[0])
-        if minutes < 1 or minutes > 1440:  # Max 24 hours
+        if minutes < 1 or minutes > 1440:
             await update.message.reply_text("❌ Schedule must be between 1 and 1440 minutes (24 hours)")
             return
 
-        chat_id = str(update.effective_chat.id)
         delay_until = time.time() + (minutes * 60)
-
         context.user_data["schedule_delay"] = delay_until
         await update.message.reply_text(
             f"⏰ Videos will be held for {minutes} minutes\n"
@@ -425,25 +454,28 @@ async def schedule_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @admin_only
 async def export_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Export statistics to a JSON file"""
+    filename = f"bot_stats_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
     try:
         export_data = {
             "export_time": datetime.now().isoformat(),
             "stats": asdict(state.stats),
             "config": state.to_dict(),
-            "admins": ADMIN_IDS
+            "admins": ADMIN_IDS,
         }
 
-        filename = f"bot_stats_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-        with open(filename, 'w') as f:
+        with open(filename, "w") as f:
             json.dump(export_data, f, indent=2)
 
-        await update.message.reply_document(
-            document=open(filename, 'rb'),
-            caption="📊 Bot statistics export"
-        )
-        os.remove(filename)  # Clean up
+        with open(filename, "rb") as doc:
+            await update.message.reply_document(document=doc, caption="📊 Bot statistics export")
     except Exception as e:
         await update.message.reply_text(f"❌ Export failed: {str(e)}")
+    finally:
+        if os.path.exists(filename):
+            try:
+                os.remove(filename)
+            except OSError:
+                pass
 
 
 # -----------------------------
@@ -454,7 +486,6 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     file_id = update.message.photo[-1].file_id
     file_unique_id = update.message.photo[-1].file_unique_id
 
-    # Check for duplicate photos
     if file_unique_id in state.video_cache:
         await update.message.reply_text("⚠️ Duplicate photo detected.")
         return
@@ -467,12 +498,13 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     context.user_data["pending_photo"] = file_id
     await update.message.reply_text(
-        "🖼️ Photo received.\n"
-        "Use /approve or /reject",
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton("✅ Approve", callback_data="approve_photo"),
-            InlineKeyboardButton("❌ Reject", callback_data="reject_photo")
-        ]])
+        "🖼️ Photo received.\nUse /approve or /reject",
+        reply_markup=InlineKeyboardMarkup(
+            [[
+                InlineKeyboardButton("✅ Approve", callback_data="approve_photo"),
+                InlineKeyboardButton("❌ Reject", callback_data="reject_photo"),
+            ]]
+        ),
     )
 
 
@@ -493,8 +525,9 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     video = message.video
+    schedule_delay = context.user_data.get("schedule_delay", 0)
+    is_scheduled = schedule_delay > time.time()
 
-    # Create video info object
     video_info = VideoInfo(
         file_id=video.file_id,
         file_unique_id=video.file_unique_id,
@@ -502,14 +535,11 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
         duration=video.duration or 0,
         width=video.width or 0,
         height=video.height or 0,
-        timestamp=time.time(),
-        checksum=""
+        timestamp=schedule_delay if is_scheduled else time.time(),
+        checksum="",
     )
-
-    # Generate checksum for content-based dedup
     video_info.checksum = generate_checksum(video_info)
 
-    # Enhanced duplicate detection
     if video.file_unique_id in state.video_cache:
         logger.info(f"Duplicate video detected (ID): {video.file_unique_id}")
         return
@@ -519,46 +549,33 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ Duplicate video detected (same content).")
         return
 
-    # Add to caches
     state.video_cache.add(video.file_unique_id)
     state.checksum_cache.add(video_info.checksum)
 
-    # Update stats
     state.stats.total_videos += 1
     state.last_video_time = time.time()
     state.batch_count += 1
 
-    # Check if scheduled delay is active
-    schedule_delay = context.user_data.get("schedule_delay", 0)
-    if schedule_delay > time.time():
+    if is_scheduled:
         remaining = int((schedule_delay - time.time()) / 60) + 1
         await update.message.reply_text(
             f"⏰ Video queued ({remaining}min remaining)\n"
             f"📊 Stats: {format_size(video_info.file_size)}, {format_duration(video_info.duration)}"
         )
-        # Store in scheduled queue
         chat_id = str(update.effective_chat.id)
-        if chat_id not in state.pending_scheduled:
-            state.pending_scheduled[chat_id] = []
-        state.pending_scheduled[chat_id].append(video_info)
+        state.pending_scheduled.setdefault(chat_id, []).append(video_info)
         return
 
-    # Progress indicator
     if state.batch_count % 5 == 0:
         await update.message.reply_text(
             f"📥 Received {state.batch_count} videos…\n"
             f"💾 {format_size(video_info.file_size)} | ⏱️ {format_duration(video_info.duration)}"
         )
 
-    # Initialize album if needed
-    if "album" not in context.user_data:
-        context.user_data["album"] = []
+    album = context.user_data.setdefault("album", [])
+    album.append(video_info)
 
-    # Store video info (not just file_id) for richer captions
-    context.user_data["album"].append(video_info)
-
-    # Check if album is full
-    if len(context.user_data["album"]) >= state.ALBUM_SIZE:
+    if len(album) >= state.ALBUM_SIZE:
         await send_album(update, context)
 
 
@@ -570,11 +587,9 @@ async def send_album(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id
     if not album:
         return
 
-    # Random delay for natural sending
     delay = random.uniform(1.5, 3)
     await asyncio.sleep(delay)
 
-    # Prepare media group with optional captions
     media_group = []
     caption_template = context.user_data.get("caption_template", "")
 
@@ -582,21 +597,17 @@ async def send_album(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id
         caption = None
         if state.auto_caption_mode and caption_template:
             caption = caption_template.format(
-                index=idx+1,
+                index=idx + 1,
                 total=len(album),
                 duration=format_duration(video_info.duration),
                 size=format_size(video_info.file_size),
-                resolution=f"{video_info.width}x{video_info.height}"
+                resolution=f"{video_info.width}x{video_info.height}",
             )
         elif state.auto_caption_mode:
             caption = f"📹 Video {idx+1}/{len(album)} | ⏱️ {format_duration(video_info.duration)}"
 
-        media_group.append(InputMediaVideo(
-            media=video_info.file_id,
-            caption=caption
-        ))
+        media_group.append(InputMediaVideo(media=video_info.file_id, caption=caption))
 
-    # Send with retry logic
     max_retries = 3
     target_chat = chat_id or update.effective_chat.id
 
@@ -607,12 +618,10 @@ async def send_album(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id
             else:
                 await context.bot.send_media_group(target_chat, media_group)
 
-            # Success
             context.user_data["album"] = []
             state.stats.total_batches += 1
             state.save_config()
 
-            # Notify completion
             if update and update.message:
                 await update.message.reply_text(
                     f"✅ Sent batch of {len(album)} videos\n"
@@ -631,20 +640,17 @@ async def send_album(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id
 
         except TelegramError as e:
             logger.error(f"Telegram error: {e}")
-            if attempt == max_retries - 1:
-                if update and update.message:
-                    await update.message.reply_text(f"❌ Failed to send album: {str(e)}")
+            if attempt == max_retries - 1 and update and update.message:
+                await update.message.reply_text(f"❌ Failed to send album: {str(e)}")
             await asyncio.sleep(1)
 
 
-async def send_album_to_chat(app, chat_id, album: List[VideoInfo]):
+async def send_album_to_chat(app, chat_id, album: List[VideoInfo]) -> bool:
     """Send album to specific chat with enhanced error handling"""
     if not album:
-        return
+        return False
 
-    media_group = []
-    for video_info in album:
-        media_group.append(InputMediaVideo(media=video_info.file_id))
+    media_group = [InputMediaVideo(media=v.file_id) for v in album]
 
     max_retries = 3
     for attempt in range(max_retries):
@@ -652,10 +658,11 @@ async def send_album_to_chat(app, chat_id, album: List[VideoInfo]):
             await app.bot.send_media_group(chat_id, media_group)
             state.stats.total_batches += 1
             state.save_config()
-            return
+            return True
         except Exception as e:
             logger.error(f"Failed to send album to {chat_id} (attempt {attempt + 1}): {e}")
-            await asyncio.sleep(2 ** attempt)  # Exponential backoff
+            await asyncio.sleep(2**attempt)
+    return False
 
 
 # -----------------------------
@@ -694,26 +701,32 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "adjust_timeout":
         current = state.FLUSH_TIMEOUT
         keyboard = [
-            [InlineKeyboardButton("-10s", callback_data="timeout_-10"),
-             InlineKeyboardButton("+10s", callback_data="timeout_+10")],
-            [InlineKeyboardButton("-30s", callback_data="timeout_-30"),
-             InlineKeyboardButton("+30s", callback_data="timeout_+30")],
-            [InlineKeyboardButton("🔙 Back", callback_data="settings")]
+            [
+                InlineKeyboardButton("-10s", callback_data="timeout_-10"),
+                InlineKeyboardButton("+10s", callback_data="timeout_+10"),
+            ],
+            [
+                InlineKeyboardButton("-30s", callback_data="timeout_-30"),
+                InlineKeyboardButton("+30s", callback_data="timeout_+30"),
+            ],
+            [InlineKeyboardButton("🔙 Back", callback_data="settings")],
         ]
         await query.edit_message_text(
             f"Current timeout: {current}s\nSelect adjustment:",
-            reply_markup=InlineKeyboardMarkup(keyboard)
+            reply_markup=InlineKeyboardMarkup(keyboard),
         )
     elif data == "adjust_album":
         current = state.ALBUM_SIZE
         keyboard = [
-            [InlineKeyboardButton("-1", callback_data="album_-1"),
-             InlineKeyboardButton("+1", callback_data="album_+1")],
-            [InlineKeyboardButton("🔙 Back", callback_data="settings")]
+            [
+                InlineKeyboardButton("-1", callback_data="album_-1"),
+                InlineKeyboardButton("+1", callback_data="album_+1"),
+            ],
+            [InlineKeyboardButton("🔙 Back", callback_data="settings")],
         ]
         await query.edit_message_text(
             f"Current album size: {current}\nSelect adjustment:",
-            reply_markup=InlineKeyboardMarkup(keyboard)
+            reply_markup=InlineKeyboardMarkup(keyboard),
         )
     elif data.startswith("timeout_"):
         change = int(data.split("_")[1])
@@ -735,38 +748,47 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def batch_watcher(app):
     now = time.time()
 
-    # Check regular albums
     for chat_id, data in list(app.chat_data.items()):
         album = data.get("album", [])
         if album and now - state.last_video_time >= state.FLUSH_TIMEOUT:
             try:
                 await app.bot.send_message(chat_id, "⏰ Batch timeout reached. Sending remaining videos…")
-                await send_album_to_chat(app, chat_id, album)
-                data["album"] = []
+                if await send_album_to_chat(app, chat_id, album):
+                    data["album"] = []
             except Exception as e:
                 logger.error(f"Watcher error for {chat_id}: {e}")
 
-    # Check scheduled sends
     for chat_id, videos in list(state.pending_scheduled.items()):
         if videos:
-            # Check if any video's schedule has expired
             ready_videos = [v for v in videos if now >= v.timestamp]
             if ready_videos:
                 try:
                     await app.bot.send_message(chat_id, f"⏰ Sending {len(ready_videos)} scheduled videos…")
-                    await send_album_to_chat(app, int(chat_id), ready_videos)
-                    state.pending_scheduled[chat_id] = [v for v in videos if v not in ready_videos]
+                    if await send_album_to_chat(app, int(chat_id), ready_videos):
+                        state.pending_scheduled[chat_id] = [v for v in videos if v not in ready_videos]
                 except Exception as e:
                     logger.error(f"Scheduled send error for {chat_id}: {e}")
+
+
+async def _watch_batches(context: ContextTypes.DEFAULT_TYPE):
+    await batch_watcher(context.application)
 
 
 # -----------------------------
 # Error Handler
 # -----------------------------
-async def _watch_batches(context: ContextTypes.DEFAULT_TYPE):
-    await batch_watcher(context.application)
+async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    logger.error(f"Update {update} caused error {context.error}")
+    if update and update.message:
+        try:
+            await update.message.reply_text("⚠️ An error occurred. Please try again.")
+        except Exception:
+            pass
 
 
+# -----------------------------
+# Post Init
+# -----------------------------
 async def post_init(app):
     state.load_config()
 
@@ -799,14 +821,17 @@ async def post_init(app):
     logger.info("✅ Bot initialized with enhanced features")
 
 
+# -----------------------------
+# Main
+# -----------------------------
 def main():
-    BOT_TOKEN = os.getenv("BOT_TOKEN")
-    if not BOT_TOKEN:
+    bot_token = os.getenv("BOT_TOKEN")
+    if not bot_token:
         raise RuntimeError("BOT_TOKEN environment variable is missing!")
 
     start_health_server()
 
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app = ApplicationBuilder().token(bot_token).build()
 
     # Command handlers
     app.add_handler(CommandHandler("start", start))
@@ -842,6 +867,7 @@ def main():
 
     logger.info("🚀 Bot is now polling with enhanced features...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
+
 
 if __name__ == "__main__":
     main()
