@@ -821,7 +821,11 @@ def main():
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN environment variable is missing!")
 
+    start_health_server()
+
     app = ApplicationBuilder().token(BOT_TOKEN).build()
+    # ... existing handlers and post_init ...
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
     # Command handlers
     app.add_handler(CommandHandler("start", start))
