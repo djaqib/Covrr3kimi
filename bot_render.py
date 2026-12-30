@@ -45,7 +45,8 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
-RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+USE_POLLING = os.getenv("USE_POLLING", "").strip().lower() in ("1", "true", "yes", "on")
+RENDER_URL = "" if USE_POLLING else os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 
 
@@ -1232,7 +1233,7 @@ async def main_async():
     else:
         from health_server import start_health_server
         health_server = start_health_server()
-        logger.warning("RENDER_EXTERNAL_URL is not set; starting long polling")
+        logger.warning("Polling mode enabled; starting long polling")
         await application.initialize()
         await application.start()
         await application.updater.start_polling(drop_pending_updates=False, allowed_updates=Update.ALL_TYPES)
