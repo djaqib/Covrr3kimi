@@ -5,7 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path in ("/health_check", "/healthz"):
+        if self.path in ("/health_check", "/healthz", "/"):
             body = b"ok"
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -26,3 +26,4 @@ def start_health_server() -> ThreadingHTTPServer:
     thread = threading.Thread(target=server.serve_forever, name="health-check", daemon=True)
     thread.start()
     return server
+```[span_1](start_span)[span_1](end_span)
