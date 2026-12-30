@@ -26,4 +26,4 @@ def start_health_server() -> ThreadingHTTPServer:
     thread = threading.Thread(target=server.serve_forever, name="health-check", daemon=True)
     thread.start()
     return server
-```[span_1](start_span)[span_1](end_span)
+
