@@ -51,7 +51,7 @@ STATS_FILE = "bot_stats.json"
 # Admin IDs (ONLY these users can use bot)
 # -----------------------------
 ADMIN_IDS = [
-    7599601301,  # KR
+    8958792281,  # KR
     8637601933,
     8976017144,
     7467197752,
