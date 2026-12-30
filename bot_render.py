@@ -19,14 +19,14 @@ import json
 import logging
 import os
 import shlex
+from dotenv import load_dotenv
+from database import db
 from logging.handlers import RotatingFileHandler
 from typing import Any, Dict, List, Union
-
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaVideo, BotCommand
 from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import Application, ApplicationBuilder, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
-from dotenv import load_dotenv
-from database import db
+
 
 load_dotenv()
 
