@@ -1,8 +1,7 @@
 """Persistent database layer for the Telegram video bot.
 
 Uses Supabase/PostgreSQL when DATABASE_URL is configured, otherwise SQLite.
-PostgreSQL connection errors are intentionally fatal instead of silently falling
-back to temporary local storage on Render.
+Automatically reconnects PostgreSQL on dropped/idle sockets.
 """
 from __future__ import annotations
 
@@ -32,6 +31,7 @@ class Database:
         self.use_postgres = bool(self.database_url)
         self.lock = threading.RLock()
         self.sqlite_conn = None
+        self.pg_conn = None
         if self.use_postgres:
             if not POSTGRES_AVAILABLE:
                 raise RuntimeError("DATABASE_URL is set, but psycopg2-binary is not installed.")
@@ -49,24 +49,59 @@ class Database:
         url = self.database_url
         if url.startswith("postgres://"):
             url = "postgresql://" + url[len("postgres://"):]
-        # Supabase requires SSL in most hosted configurations.
         if "sslmode=" not in url:
             url += "&sslmode=require" if "?" in url else "?sslmode=require"
         try:
-            self.pg_conn = psycopg2.connect(url, connect_timeout=10, application_name="telegram-video-bot")
+            if self.pg_conn is not None:
+                try:
+                    self.pg_conn.close()
+                except Exception:
+                    pass
+            self.pg_conn = psycopg2.connect(
+                url,
+                connect_timeout=10,
+                keepalives=1,
+                keepalives_idle=30,
+                keepalives_interval=10,
+                keepalives_count=5,
+                application_name="telegram-video-bot",
+            )
             self.pg_conn.autocommit = False
         except Exception as exc:
-            raise RuntimeError(f"Could not connect to DATABASE_URL. Check the Supabase connection string and network settings ({type(exc).__name__}).") from exc
+            raise RuntimeError(
+                f"Could not connect to DATABASE_URL. Check the Supabase connection string and network settings ({type(exc).__name__})."
+            ) from exc
+
+    def _ensure_postgres_alive(self) -> None:
+        if not self.use_postgres:
+            return
+        if self.pg_conn is None or self.pg_conn.closed != 0:
+            self._init_postgres()
+            return
+        try:
+            with self.pg_conn.cursor() as cur:
+                cur.execute("SELECT 1")
+            self.pg_conn.rollback()
+        except Exception:
+            logger.warning("PostgreSQL connection dropped; reconnecting...")
+            self._init_postgres()
 
     @contextmanager
     def get_connection(self):
         if self.use_postgres:
             with self.lock:
+                self._ensure_postgres_alive()
                 try:
                     yield self.pg_conn
                     self.pg_conn.commit()
-                except Exception:
-                    self.pg_conn.rollback()
+                except Exception as exc:
+                    try:
+                        self.pg_conn.rollback()
+                    except Exception:
+                        pass
+                    if isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError)):
+                        logger.warning("PostgreSQL operational error (%s); reconnecting once", exc)
+                        self._init_postgres()
                     raise
         else:
             with self.lock:
@@ -119,7 +154,6 @@ class Database:
             cur.close()
 
     def _ensure_vault_column(self, cur) -> None:
-        """Add vault_msg_id to videos if missing (idempotent on both backends)."""
         if self.use_postgres:
             cur.execute("ALTER TABLE videos ADD COLUMN IF NOT EXISTS vault_msg_id BIGINT")
         else:
@@ -136,14 +170,23 @@ class Database:
             return None
         return dict(row) if not isinstance(row, dict) else row
 
-    # Admin/user methods
     def add_admin(self, user_id: int, username=None, first_name=None, last_name=None) -> bool:
         with self.get_connection() as conn:
             cur = conn.cursor()
             if self.use_postgres:
-                cur.execute("INSERT INTO users(user_id,username,first_name,last_name,is_admin) VALUES(%s,%s,%s,%s,TRUE) ON CONFLICT(user_id) DO UPDATE SET username=EXCLUDED.username, first_name=EXCLUDED.first_name, last_name=EXCLUDED.last_name, is_admin=TRUE", (user_id, username, first_name, last_name))
+                cur.execute(
+                    "INSERT INTO users(user_id,username,first_name,last_name,is_admin) VALUES(%s,%s,%s,%s,TRUE) "
+                    "ON CONFLICT(user_id) DO UPDATE SET username=EXCLUDED.username, first_name=EXCLUDED.first_name, "
+                    "last_name=EXCLUDED.last_name, is_admin=TRUE",
+                    (user_id, username, first_name, last_name),
+                )
             else:
-                cur.execute("INSERT INTO users(user_id,username,first_name,last_name,is_admin) VALUES(?,?,?,?,1) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name, last_name=excluded.last_name, is_admin=1", (user_id, username, first_name, last_name))
+                cur.execute(
+                    "INSERT INTO users(user_id,username,first_name,last_name,is_admin) VALUES(?,?,?,?,1) "
+                    "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name, "
+                    "last_name=excluded.last_name, is_admin=1",
+                    (user_id, username, first_name, last_name),
+                )
             cur.close()
         return True
 
@@ -161,7 +204,7 @@ class Database:
             cur.execute(self._sql("SELECT user_id, username, first_name FROM users WHERE is_admin=TRUE ORDER BY user_id"))
             rows = cur.fetchall()
             cur.close()
-        return [dict(r) if isinstance(r, dict) else dict(zip(["user_id","username","first_name"], r)) for r in rows]
+        return [dict(r) if isinstance(r, dict) else dict(zip(["user_id", "username", "first_name"], r)) for r in rows]
 
     def is_admin(self, user_id: int) -> bool:
         with self.get_connection() as conn:
@@ -178,20 +221,34 @@ class Database:
         with self.get_connection() as conn:
             cur = conn.cursor()
             if self.use_postgres:
-                cur.execute("INSERT INTO users(user_id,username,first_name,last_name) VALUES(%s,%s,%s,%s) ON CONFLICT(user_id) DO UPDATE SET username=EXCLUDED.username, first_name=EXCLUDED.first_name, last_name=EXCLUDED.last_name, last_seen=CURRENT_TIMESTAMP", (user_id, username, first_name, last_name))
+                cur.execute(
+                    "INSERT INTO users(user_id,username,first_name,last_name) VALUES(%s,%s,%s,%s) "
+                    "ON CONFLICT(user_id) DO UPDATE SET username=EXCLUDED.username, first_name=EXCLUDED.first_name, "
+                    "last_name=EXCLUDED.last_name, last_seen=CURRENT_TIMESTAMP",
+                    (user_id, username, first_name, last_name),
+                )
             else:
-                cur.execute("INSERT INTO users(user_id,username,first_name,last_name) VALUES(?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name, last_name=excluded.last_name, last_seen=CURRENT_TIMESTAMP", (user_id, username, first_name, last_name))
+                cur.execute(
+                    "INSERT INTO users(user_id,username,first_name,last_name) VALUES(?,?,?,?) "
+                    "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name, "
+                    "last_name=excluded.last_name, last_seen=CURRENT_TIMESTAMP",
+                    (user_id, username, first_name, last_name),
+                )
             cur.close()
 
-    # Settings are JSON encoded to preserve bool/int/string types.
     def get_all_settings(self) -> Dict[str, Any]:
         with self.get_connection() as conn:
-            cur = self._cursor(conn); cur.execute("SELECT key,value FROM settings"); rows = cur.fetchall(); cur.close()
+            cur = self._cursor(conn)
+            cur.execute("SELECT key,value FROM settings")
+            rows = cur.fetchall()
+            cur.close()
         result = {}
         for row in rows:
             key, value = (row["key"], row["value"]) if isinstance(row, dict) else (row[0], row[1])
-            try: result[key] = json.loads(value)
-            except Exception: result[key] = value
+            try:
+                result[key] = json.loads(value)
+            except Exception:
+                result[key] = value
         return result
 
     def set_setting(self, key: str, value: Any) -> None:
@@ -199,49 +256,75 @@ class Database:
         with self.get_connection() as conn:
             cur = conn.cursor()
             if self.use_postgres:
-                cur.execute("INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=CURRENT_TIMESTAMP", (key, raw))
+                cur.execute(
+                    "INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT(key) DO UPDATE "
+                    "SET value=EXCLUDED.value, updated_at=CURRENT_TIMESTAMP",
+                    (key, raw),
+                )
             else:
-                cur.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=CURRENT_TIMESTAMP", (key, raw))
+                cur.execute(
+                    "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE "
+                    "SET value=excluded.value, updated_at=CURRENT_TIMESTAMP",
+                    (key, raw),
+                )
             cur.close()
 
-    # Video library and queue
     def video_exists(self, file_unique_id: str) -> bool:
         with self.get_connection() as conn:
-            cur = conn.cursor(); cur.execute(self._sql("SELECT 1 FROM videos WHERE file_unique_id=? LIMIT 1"), (file_unique_id,)); found = cur.fetchone() is not None; cur.close()
+            cur = conn.cursor()
+            cur.execute(self._sql("SELECT 1 FROM videos WHERE file_unique_id=? LIMIT 1"), (file_unique_id,))
+            found = cur.fetchone() is not None
+            cur.close()
         return found
 
     def add_video(self, file_id: str, file_unique_id: str, checksum: str, file_size: int, duration: int, width: int, height: int, chat_id: int, user_id: int) -> bool:
         with self.get_connection() as conn:
             cur = conn.cursor()
             try:
-                cur.execute(self._sql("INSERT INTO videos(file_id,file_unique_id,checksum,file_size,duration,width,height,chat_id,user_id,status) VALUES(?,?,?,?,?,?,?,?,?,'queued')"), (file_id,file_unique_id,checksum,file_size,duration,width,height,chat_id,user_id))
+                cur.execute(
+                    self._sql("INSERT INTO videos(file_id,file_unique_id,checksum,file_size,duration,width,height,chat_id,user_id,status) VALUES(?,?,?,?,?,?,?,?,?,'queued')"),
+                    (file_id, file_unique_id, checksum, file_size, duration, width, height, chat_id, user_id),
+                )
             except Exception as exc:
                 if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
-                    conn.rollback(); cur.close(); return False
+                    conn.rollback()
+                    cur.close()
+                    return False
                 raise
             cur.close()
         return True
 
     def photo_exists(self, file_unique_id: str) -> bool:
         with self.get_connection() as conn:
-            cur = conn.cursor(); cur.execute(self._sql("SELECT 1 FROM photos WHERE file_unique_id=? LIMIT 1"), (file_unique_id,)); found = cur.fetchone() is not None; cur.close()
+            cur = conn.cursor()
+            cur.execute(self._sql("SELECT 1 FROM photos WHERE file_unique_id=? LIMIT 1"), (file_unique_id,))
+            found = cur.fetchone() is not None
+            cur.close()
         return found
 
     def add_photo(self, file_id: str, file_unique_id: str, file_size: int, chat_id: int, user_id: int) -> bool:
         with self.get_connection() as conn:
             cur = conn.cursor()
             try:
-                cur.execute(self._sql("INSERT INTO photos(file_id,file_unique_id,file_size,chat_id,user_id) VALUES(?,?,?,?,?)"), (file_id,file_unique_id,file_size,chat_id,user_id))
+                cur.execute(
+                    self._sql("INSERT INTO photos(file_id,file_unique_id,file_size,chat_id,user_id) VALUES(?,?,?,?,?)"),
+                    (file_id, file_unique_id, file_size, chat_id, user_id),
+                )
             except Exception as exc:
                 if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
-                    conn.rollback(); cur.close(); return False
+                    conn.rollback()
+                    cur.close()
+                    return False
                 raise
             cur.close()
         return True
 
     def get_photo(self, file_unique_id: str) -> Optional[Dict[str, Any]]:
         with self.get_connection() as conn:
-            cur = self._cursor(conn); cur.execute(self._sql("SELECT file_id,file_unique_id,file_size FROM photos WHERE file_unique_id=?"), (file_unique_id,)); row = cur.fetchone(); cur.close()
+            cur = self._cursor(conn)
+            cur.execute(self._sql("SELECT file_id,file_unique_id,file_size FROM photos WHERE file_unique_id=?"), (file_unique_id,))
+            row = cur.fetchone()
+            cur.close()
         return self._dict(row)
 
     def delete_photo(self, file_unique_id: str) -> bool:
@@ -258,9 +341,12 @@ class Database:
     def search_photos(self, query: str, limit: int = 10, offset: int = 0) -> List[Dict[str, Any]]:
         q = f"%{query.strip()}%"
         with self.get_connection() as conn:
-            cur = self._cursor(conn); cur.execute(self._sql("SELECT file_id,file_unique_id,file_size,created_at FROM photos WHERE (file_unique_id LIKE ? OR file_id LIKE ?) ORDER BY id DESC LIMIT ? OFFSET ?"), (q,q,limit,offset)); rows = cur.fetchall(); cur.close()
-        keys = ["file_id","file_unique_id","file_size","created_at"]
-        return [dict(r) if isinstance(r, dict) else dict(zip(keys,r)) for r in rows]
+            cur = self._cursor(conn)
+            cur.execute(self._sql("SELECT file_id,file_unique_id,file_size,created_at FROM photos WHERE (file_unique_id LIKE ? OR file_id LIKE ?) ORDER BY id DESC LIMIT ? OFFSET ?"), (q, q, limit, offset))
+            rows = cur.fetchall()
+            cur.close()
+        keys = ["file_id", "file_unique_id", "file_size", "created_at"]
+        return [dict(r) if isinstance(r, dict) else dict(zip(keys, r)) for r in rows]
 
     def count_photos(self, query: str = "") -> int:
         with self.get_connection() as conn:
@@ -270,40 +356,52 @@ class Database:
                 cur.execute(self._sql("SELECT COUNT(*) FROM photos WHERE (file_unique_id LIKE ? OR file_id LIKE ?)"), (q, q))
             else:
                 cur.execute("SELECT COUNT(*) FROM photos")
-            row = cur.fetchone(); cur.close()
+            row = cur.fetchone()
+            cur.close()
         return int(row[0] if row else 0)
 
     def enqueue_video(self, chat_id: int, user_id: int, payload: Dict[str, Any]) -> bool:
         with self.get_connection() as conn:
             cur = conn.cursor()
             try:
-                cur.execute(self._sql("INSERT INTO queue_items(chat_id,user_id,file_id,file_unique_id,file_size,duration,width,height,checksum) VALUES(?,?,?,?,?,?,?,?,?)"), (chat_id,user_id,payload["file_id"],payload["file_unique_id"],payload.get("file_size",0),payload.get("duration",0),payload.get("width",0),payload.get("height",0),payload.get("checksum","")))
+                cur.execute(
+                    self._sql("INSERT INTO queue_items(chat_id,user_id,file_id,file_unique_id,file_size,duration,width,height,checksum) VALUES(?,?,?,?,?,?,?,?,?)"),
+                    (chat_id, user_id, payload["file_id"], payload["file_unique_id"], payload.get("file_size", 0), payload.get("duration", 0), payload.get("width", 0), payload.get("height", 0), payload.get("checksum", "")),
+                )
             except Exception:
-                cur.close(); raise
+                cur.close()
+                raise
             cur.close()
         return True
 
     def get_queue(self, chat_id: int, user_id: int) -> List[Dict[str, Any]]:
         with self.get_connection() as conn:
-            cur = self._cursor(conn); cur.execute(self._sql("SELECT file_id,file_unique_id,file_size,duration,width,height,checksum FROM queue_items WHERE chat_id=? AND user_id=? ORDER BY id"), (chat_id,user_id)); rows = cur.fetchall(); cur.close()
-        return [dict(r) if isinstance(r, dict) else dict(zip(["file_id","file_unique_id","file_size","duration","width","height","checksum"], r)) for r in rows]
+            cur = self._cursor(conn)
+            cur.execute(self._sql("SELECT file_id,file_unique_id,file_size,duration,width,height,checksum FROM queue_items WHERE chat_id=? AND user_id=? ORDER BY id"), (chat_id, user_id))
+            rows = cur.fetchall()
+            cur.close()
+        return [dict(r) if isinstance(r, dict) else dict(zip(["file_id", "file_unique_id", "file_size", "duration", "width", "height", "checksum"], r)) for r in rows]
 
     def remove_queue_items(self, chat_id: int, user_id: int, unique_ids: List[str]) -> int:
-        if not unique_ids: return 0
+        if not unique_ids:
+            return 0
         removed = 0
         with self.get_connection() as conn:
             cur = conn.cursor()
             for uid in unique_ids:
-                cur.execute(self._sql("DELETE FROM queue_items WHERE chat_id=? AND user_id=? AND file_unique_id=?"), (chat_id,user_id,uid)); removed += cur.rowcount
+                cur.execute(self._sql("DELETE FROM queue_items WHERE chat_id=? AND user_id=? AND file_unique_id=?"), (chat_id, user_id, uid))
+                removed += cur.rowcount
             cur.close()
         return removed
 
     def remove_video_record(self, file_unique_id: str) -> None:
         with self.get_connection() as conn:
-            cur = conn.cursor(); cur.execute(self._sql("DELETE FROM videos WHERE file_unique_id=?"), (file_unique_id,)); cur.execute(self._sql("DELETE FROM queue_items WHERE file_unique_id=?"), (file_unique_id,)); cur.close()
+            cur = conn.cursor()
+            cur.execute(self._sql("DELETE FROM videos WHERE file_unique_id=?"), (file_unique_id,))
+            cur.execute(self._sql("DELETE FROM queue_items WHERE file_unique_id=?"), (file_unique_id,))
+            cur.close()
 
     def delete_video(self, file_unique_id: str) -> bool:
-        """Fully delete a video from the library, queue, tags, captions and favorites."""
         with self.get_connection() as conn:
             cur = conn.cursor()
             cur.execute(self._sql("DELETE FROM videos WHERE file_unique_id=?"), (file_unique_id,))
@@ -333,7 +431,6 @@ class Database:
         return int(val) if val is not None else None
 
     def get_unvaulted_videos(self, limit: int = 100) -> List[Dict[str, Any]]:
-        """Videos not yet mirrored to the vault channel."""
         with self.get_connection() as conn:
             cur = self._cursor(conn)
             cur.execute(self._sql("SELECT file_id,file_unique_id,file_size,duration,width,height,status,created_at FROM videos WHERE vault_msg_id IS NULL ORDER BY id ASC LIMIT ?"), (max(1, min(int(limit), 500)),))
@@ -352,26 +449,34 @@ class Database:
 
     def mark_video_sent(self, file_unique_id: str) -> None:
         with self.get_connection() as conn:
-            cur = conn.cursor(); cur.execute(self._sql("UPDATE videos SET status='sent', sent_at=CURRENT_TIMESTAMP WHERE file_unique_id=?"), (file_unique_id,)); cur.close()
+            cur = conn.cursor()
+            cur.execute(self._sql("UPDATE videos SET status='sent', sent_at=CURRENT_TIMESTAMP WHERE file_unique_id=?"), (file_unique_id,))
+            cur.close()
 
     def get_video(self, file_unique_id: str) -> Optional[Dict[str, Any]]:
         with self.get_connection() as conn:
-            cur = self._cursor(conn); cur.execute(self._sql("SELECT file_id,file_unique_id,file_size,duration,width,height,status,created_at FROM videos WHERE file_unique_id=?"), (file_unique_id,)); row = cur.fetchone(); cur.close()
+            cur = self._cursor(conn)
+            cur.execute(self._sql("SELECT file_id,file_unique_id,file_size,duration,width,height,status,created_at FROM videos WHERE file_unique_id=?"), (file_unique_id,))
+            row = cur.fetchone()
+            cur.close()
         return self._dict(row)
 
     def get_video_tags(self, file_unique_id: str) -> List[str]:
         with self.get_connection() as conn:
             cur = self._cursor(conn)
             cur.execute(self._sql("SELECT tag FROM video_tags WHERE file_unique_id=? ORDER BY tag"), (file_unique_id,))
-            rows = cur.fetchall(); cur.close()
+            rows = cur.fetchall()
+            cur.close()
         return [r["tag"] if isinstance(r, dict) else r[0] for r in rows]
 
     def add_tag(self, file_unique_id: str, tag: str) -> None:
         tag = tag.strip().lower()
-        if not tag: return
+        if not tag:
+            return
         with self.get_connection() as conn:
             cur = conn.cursor()
-            cur.execute(self._sql("INSERT OR IGNORE INTO video_tags(file_unique_id,tag) VALUES(?,?)") if not self.use_postgres else self._sql("INSERT INTO video_tags(file_unique_id,tag) VALUES(?,?) ON CONFLICT DO NOTHING"), (file_unique_id, tag))
+            sql = "INSERT OR IGNORE INTO video_tags(file_unique_id,tag) VALUES(?,?)" if not self.use_postgres else "INSERT INTO video_tags(file_unique_id,tag) VALUES(?,?) ON CONFLICT DO NOTHING"
+            cur.execute(self._sql(sql), (file_unique_id, tag))
             cur.close()
 
     def remove_tag(self, file_unique_id: str, tag: str) -> bool:
@@ -385,22 +490,30 @@ class Database:
     def set_caption(self, file_unique_id: str, caption: str) -> None:
         with self.get_connection() as conn:
             cur = conn.cursor()
-            cur.execute(self._sql("INSERT INTO captions(file_unique_id,caption) VALUES(?,?) ON CONFLICT(file_unique_id) DO UPDATE SET caption=EXCLUDED.caption") if self.use_postgres else self._sql("INSERT INTO captions(file_unique_id,caption) VALUES(?,?) ON CONFLICT(file_unique_id) DO UPDATE SET caption=excluded.caption"), (file_unique_id, caption))
+            sql = (
+                "INSERT INTO captions(file_unique_id,caption) VALUES(?,?) ON CONFLICT(file_unique_id) DO UPDATE SET caption=EXCLUDED.caption"
+                if self.use_postgres
+                else "INSERT INTO captions(file_unique_id,caption) VALUES(?,?) ON CONFLICT(file_unique_id) DO UPDATE SET caption=excluded.caption"
+            )
+            cur.execute(self._sql(sql), (file_unique_id, caption))
             cur.close()
 
     def get_caption(self, file_unique_id: str) -> Optional[str]:
         with self.get_connection() as conn:
             cur = self._cursor(conn)
             cur.execute(self._sql("SELECT caption FROM captions WHERE file_unique_id=?"), (file_unique_id,))
-            row = cur.fetchone(); cur.close()
-        if not row: return None
+            row = cur.fetchone()
+            cur.close()
+        if not row:
+            return None
         return row["caption"] if isinstance(row, dict) else row[0]
 
     def list_tags(self) -> List[str]:
         with self.get_connection() as conn:
             cur = self._cursor(conn)
             cur.execute("SELECT tag, COUNT(*) AS cnt FROM video_tags GROUP BY tag ORDER BY cnt DESC, tag")
-            rows = cur.fetchall(); cur.close()
+            rows = cur.fetchall()
+            cur.close()
         return [r["tag"] if isinstance(r, dict) else r[0] for r in rows]
 
     def search_videos_smart(
@@ -415,7 +528,6 @@ class Database:
         tag: Optional[str] = None,
         favorites_of: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        """Search by ID text, duration/size filters, tag, or favorites. Shared library: no user scoping."""
         clauses = ["1=1"]
         params: List[Any] = []
         clean_query = (query or "").strip()
@@ -445,8 +557,10 @@ class Database:
         if favorites_of is not None:
             clauses.append("EXISTS (SELECT 1 FROM favorites f WHERE f.file_unique_id=v.file_unique_id AND f.user_id=?)")
             params.append(favorites_of)
-        sql = ("SELECT v.file_id,v.file_unique_id,v.file_size,v.duration,v.width,v.height,v.status,v.created_at "
-               "FROM videos v WHERE " + " AND ".join(clauses) + " ORDER BY v.id DESC LIMIT ? OFFSET ?")
+        sql = (
+            "SELECT v.file_id,v.file_unique_id,v.file_size,v.duration,v.width,v.height,v.status,v.created_at "
+            "FROM videos v WHERE " + " AND ".join(clauses) + " ORDER BY v.id DESC LIMIT ? OFFSET ?"
+        )
         params.append(max(1, min(int(limit), 100)))
         params.append(max(0, int(offset)))
         with self.get_connection() as conn:
@@ -479,13 +593,17 @@ class Database:
                 needle = f"%{clean_query}%"
                 params.extend([needle, needle])
         if exact_duration is not None:
-            clauses.append("v.duration=?"); params.append(int(exact_duration))
+            clauses.append("v.duration=?")
+            params.append(int(exact_duration))
         elif min_duration is not None:
-            clauses.append("v.duration>=?"); params.append(int(min_duration))
+            clauses.append("v.duration>=?")
+            params.append(int(min_duration))
         if min_size_mb is not None:
-            clauses.append("v.file_size>=?"); params.append(int(float(min_size_mb) * 1024 * 1024))
+            clauses.append("v.file_size>=?")
+            params.append(int(float(min_size_mb) * 1024 * 1024))
         if max_size_mb is not None:
-            clauses.append("v.file_size<=?"); params.append(int(float(max_size_mb) * 1024 * 1024))
+            clauses.append("v.file_size<=?")
+            params.append(int(float(max_size_mb) * 1024 * 1024))
         if tag:
             clauses.append("EXISTS (SELECT 1 FROM video_tags t WHERE t.file_unique_id=v.file_unique_id AND t.tag=?)")
             params.append(tag.strip().lower())
@@ -496,15 +614,14 @@ class Database:
         with self.get_connection() as conn:
             cur = conn.cursor()
             cur.execute(self._sql(sql), tuple(params))
-            row = cur.fetchone(); cur.close()
+            row = cur.fetchone()
+            cur.close()
         return int(row[0] if row else 0)
 
     def search_videos(self, query: str, limit: int = 10) -> List[Dict[str, Any]]:
-        """Backward-compatible wrapper using smart-search behavior (shared library)."""
         return self.search_videos_smart(query, limit=limit)
 
     def get_all_videos(self, limit: int = 10000, offset: int = 0) -> List[Dict[str, Any]]:
-        """Return saved videos in oldest-first order for bulk sending. Shared library."""
         with self.get_connection() as conn:
             cur = self._cursor(conn)
             cur.execute(self._sql("SELECT file_id,file_unique_id,file_size,duration,width,height,status,created_at FROM videos ORDER BY id ASC LIMIT ? OFFSET ?"), (max(1, min(int(limit), 20000)), max(0, int(offset))))
@@ -514,7 +631,6 @@ class Database:
         return [dict(r) if isinstance(r, dict) else dict(zip(keys, r)) for r in rows]
 
     def get_recent_videos(self, limit: int = 40, offset: int = 0) -> List[Dict[str, Any]]:
-        """Return the newest saved videos first (for /recent)."""
         with self.get_connection() as conn:
             cur = self._cursor(conn)
             cur.execute(self._sql("SELECT file_id,file_unique_id,file_size,duration,width,height,status,created_at FROM videos ORDER BY id DESC LIMIT ? OFFSET ?"), (max(1, min(int(limit), 100)), max(0, int(offset))))
@@ -524,7 +640,6 @@ class Database:
         return [dict(r) if isinstance(r, dict) else dict(zip(keys, r)) for r in rows]
 
     def get_all_photo_refs(self, limit: int = 50000) -> List[Dict[str, Any]]:
-        """Return photo file refs for dead-file scanning."""
         with self.get_connection() as conn:
             cur = self._cursor(conn)
             cur.execute(self._sql("SELECT file_id,file_unique_id FROM photos ORDER BY id ASC LIMIT ?"), (max(1, min(int(limit), 100000)),))
@@ -540,14 +655,16 @@ class Database:
                 cur.execute(self._sql("SELECT v.file_id,v.file_unique_id,v.file_size,v.duration,v.width,v.height,v.status,v.created_at FROM videos v WHERE EXISTS (SELECT 1 FROM video_tags t WHERE t.file_unique_id=v.file_unique_id AND t.tag=?) ORDER BY RANDOM() LIMIT 1"), (tag.strip().lower(),))
             else:
                 cur.execute("SELECT file_id,file_unique_id,file_size,duration,width,height,status,created_at FROM videos ORDER BY RANDOM() LIMIT 1")
-            row = cur.fetchone(); cur.close()
+            row = cur.fetchone()
+            cur.close()
         return self._dict(row)
 
     def get_total_size(self) -> int:
         with self.get_connection() as conn:
             cur = conn.cursor()
             cur.execute("SELECT COALESCE(SUM(file_size),0) FROM videos")
-            row = cur.fetchone(); cur.close()
+            row = cur.fetchone()
+            cur.close()
         return int(row[0] if row else 0)
 
     def is_favorite(self, user_id: int, file_unique_id: str) -> bool:
@@ -559,7 +676,6 @@ class Database:
         return found
 
     def toggle_favorite(self, user_id: int, file_unique_id: str) -> bool:
-        """Toggle favorite state and return True when the item is now favorited."""
         with self.get_connection() as conn:
             cur = conn.cursor()
             cur.execute(self._sql("SELECT 1 FROM favorites WHERE user_id=? AND file_unique_id=? LIMIT 1"), (user_id, file_unique_id))
@@ -574,41 +690,59 @@ class Database:
         return result
 
     def get_counts(self, user_id: Optional[int] = None) -> Dict[str, int]:
-        """Shared-library counts. user_id only affects queue counts."""
         with self.get_connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT COUNT(*) FROM videos"); videos = cur.fetchone()[0]
-            cur.execute("SELECT COUNT(*) FROM photos"); photos = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM videos")
+            videos = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM photos")
+            photos = cur.fetchone()[0]
             if user_id is None:
-                cur.execute("SELECT COUNT(*) FROM queue_items"); queued = cur.fetchone()[0]
+                cur.execute("SELECT COUNT(*) FROM queue_items")
+                queued = cur.fetchone()[0]
             else:
-                cur.execute(self._sql("SELECT COUNT(*) FROM queue_items WHERE user_id=?"), (user_id,)); queued = cur.fetchone()[0]
+                cur.execute(self._sql("SELECT COUNT(*) FROM queue_items WHERE user_id=?"), (user_id,))
+                queued = cur.fetchone()[0]
             cur.close()
         return {"videos": int(videos), "queued": int(queued), "photos": int(photos)}
 
-    # Statistics
     def increment_stat(self, metric: str, amount: int = 1) -> int:
         with self.get_connection() as conn:
             cur = conn.cursor()
             if self.use_postgres:
-                cur.execute("INSERT INTO statistics(metric,value) VALUES(%s,%s) ON CONFLICT(metric) DO UPDATE SET value=statistics.value+EXCLUDED.value, updated_at=CURRENT_TIMESTAMP RETURNING value", (metric, amount)); value = cur.fetchone()[0]
+                cur.execute(
+                    "INSERT INTO statistics(metric,value) VALUES(%s,%s) ON CONFLICT(metric) DO UPDATE "
+                    "SET value=statistics.value+EXCLUDED.value, updated_at=CURRENT_TIMESTAMP RETURNING value",
+                    (metric, amount),
+                )
+                value = cur.fetchone()[0]
             else:
-                cur.execute("INSERT INTO statistics(metric,value) VALUES(?,?) ON CONFLICT(metric) DO UPDATE SET value=value+excluded.value, updated_at=CURRENT_TIMESTAMP", (metric, amount)); cur.execute("SELECT value FROM statistics WHERE metric=?", (metric,)); value = cur.fetchone()[0]
+                cur.execute(
+                    "INSERT INTO statistics(metric,value) VALUES(?,?) ON CONFLICT(metric) DO UPDATE "
+                    "SET value=value+excluded.value, updated_at=CURRENT_TIMESTAMP",
+                    (metric, amount),
+                )
+                cur.execute("SELECT value FROM statistics WHERE metric=?", (metric,))
+                value = cur.fetchone()[0]
             cur.close()
         return int(value)
 
     def get_stat(self, metric: str) -> int:
         with self.get_connection() as conn:
-            cur = conn.cursor(); cur.execute(self._sql("SELECT value FROM statistics WHERE metric=?"), (metric,)); row = cur.fetchone(); cur.close()
+            cur = conn.cursor()
+            cur.execute(self._sql("SELECT value FROM statistics WHERE metric=?"), (metric,))
+            row = cur.fetchone()
+            cur.close()
         return int((row[0] if row else 0))
 
     def get_all_stats(self) -> Dict[str, int]:
         with self.get_connection() as conn:
-            cur = conn.cursor(); cur.execute("SELECT metric,value FROM statistics"); rows = cur.fetchall(); cur.close()
+            cur = conn.cursor()
+            cur.execute("SELECT metric,value FROM statistics")
+            rows = cur.fetchall()
+            cur.close()
         return {str(r[0]): int(r[1]) for r in rows}
 
     def export_library(self) -> Dict[str, Any]:
-        """Export the full shared library as a JSON-serializable dict."""
         with self.get_connection() as conn:
             cur = self._cursor(conn)
             cur.execute("SELECT file_id,file_unique_id,file_size,duration,width,height,status,created_at FROM videos ORDER BY id")
@@ -620,18 +754,16 @@ class Database:
             cur.execute("SELECT file_unique_id, caption FROM captions")
             caps = cur.fetchall()
             cur.close()
-        vk = ["file_id","file_unique_id","file_size","duration","width","height","status","created_at"]
-        pk = ["file_id","file_unique_id","file_size","created_at"]
+        vk = ["file_id", "file_unique_id", "file_size", "duration", "width", "height", "status", "created_at"]
+        pk = ["file_id", "file_unique_id", "file_size", "created_at"]
         return {
             "videos": [dict(r) if isinstance(r, dict) else dict(zip(vk, r)) for r in vids],
             "photos": [dict(r) if isinstance(r, dict) else dict(zip(pk, r)) for r in pics],
-            "tags": [dict(r) if isinstance(r, dict) else dict(zip(["file_unique_id","tag"], r)) for r in tags],
-            "captions": [dict(r) if isinstance(r, dict) else dict(zip(["file_unique_id","caption"], r)) for r in caps],
+            "tags": [dict(r) if isinstance(r, dict) else dict(zip(["file_unique_id", "tag"], r)) for r in tags],
+            "captions": [dict(r) if isinstance(r, dict) else dict(zip(["file_unique_id", "caption"], r)) for r in caps],
         }
 
-    
     def get_recent_photos(self, limit: int = 5) -> List[Dict[str, Any]]:
-        """Return the most recently added photos (newest first)."""
         with self.get_connection() as conn:
             cur = self._cursor(conn)
             cur.execute(self._sql("SELECT file_id,file_unique_id,file_size,created_at FROM photos ORDER BY id DESC LIMIT ?"), (max(1, min(int(limit), 50)),))
@@ -641,7 +773,6 @@ class Database:
         return [dict(r) if isinstance(r, dict) else dict(zip(keys, r)) for r in rows]
 
     def get_all_photos(self, limit: int = 10000) -> List[Dict[str, Any]]:
-        """Return all saved photos (oldest first) for scanning."""
         with self.get_connection() as conn:
             cur = self._cursor(conn)
             cur.execute(self._sql("SELECT file_id,file_unique_id,file_size,created_at FROM photos ORDER BY id ASC LIMIT ?"), (max(1, min(int(limit), 20000)),))
@@ -651,7 +782,6 @@ class Database:
         return [dict(r) if isinstance(r, dict) else dict(zip(keys, r)) for r in rows]
 
     def delete_videos_batch(self, unique_ids: List[str]) -> int:
-        """Delete multiple videos fully (library, queue, tags, captions). Returns count removed."""
         removed = 0
         with self.get_connection() as conn:
             cur = conn.cursor()
@@ -665,7 +795,6 @@ class Database:
         return removed
 
     def delete_photos_batch(self, unique_ids: List[str]) -> int:
-        """Delete multiple photos. Returns count removed."""
         removed = 0
         with self.get_connection() as conn:
             cur = conn.cursor()
@@ -676,7 +805,6 @@ class Database:
         return removed
 
     def find_duplicates(self) -> List[List[Dict[str, Any]]]:
-        """Group videos by checksum (size+duration+width+height). Returns groups with 2+ members, oldest first."""
         with self.get_connection() as conn:
             cur = self._cursor(conn)
             cur.execute(self._sql("SELECT file_unique_id,checksum,file_size,duration,status,created_at FROM videos WHERE checksum IS NOT NULL AND checksum != '' ORDER BY id ASC"))
@@ -691,10 +819,143 @@ class Database:
 
     def close(self) -> None:
         try:
-            if self.use_postgres: self.pg_conn.close()
-            elif self.sqlite_conn: self.sqlite_conn.close()
+            if self.use_postgres and self.pg_conn:
+                self.pg_conn.close()
+            elif self.sqlite_conn:
+                self.sqlite_conn.close()
         except Exception:
             logger.exception("Error closing database")
 
 
 db = Database()
+```[span_11](start_span)[span_11](end_span)
+
+#### 2. `health_server.py`
+
+```python
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path in ("/health_check", "/healthz", "/"):
+            body = b"ok"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_health_server() -> ThreadingHTTPServer:
+    port = int(os.getenv("PORT", "10000"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    thread = threading.Thread(target=server.serve_forever, name="health-check", daemon=True)
+    thread.start()
+    return server
+```[span_12](start_span)[span_12](end_span)
+
+#### 3. `bot_render.py` (key changes to apply to your file)
+
+Replace the `deny`, `post_shutdown`, and `main_async` sections in `bot_render.py` with these:
+
+```python
+import time
+from aiohttp import web
+
+_deny_cooldown: Dict[int, float] = {}
+
+
+async def deny(update: Update) -> None:
+    msg = update.effective_message
+    user = update.effective_user
+    if not msg or not user:
+        return
+    if update.effective_chat and update.effective_chat.type != "private":
+        return
+    now = time.monotonic()
+    if now - _deny_cooldown.get(user.id, 0.0) < 60:
+        return
+    _deny_cooldown[user.id] = now
+    try:
+        await msg.reply_text("🔒 This bot is private and admin-only.")
+    except RetryAfter:
+        pass
+
+
+async def on_shutdown(application: Application) -> None:
+    await asyncio.to_thread(db.close)
+```[span_13](start_span)[span_13](end_span)
+
+And in `main_async()`:
+
+```python
+    builder = (
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .post_init(post_init)
+        .post_shutdown(on_shutdown)
+    )
+    application = builder.build()
+    # ... register all handlers exactly as before ...
+
+    if RENDER_URL:
+        webhook_url = f"{RENDER_URL}/telegram"
+        logger.info("Starting webhook listener on port %s", PORT)
+        await application.initialize()
+        await application.start()
+
+        async def _health_handler(request: web.Request) -> web.Response:
+            return web.Response(text="ok")
+
+        # Attach health route to PTB's aiohttp server if available, or start webhook
+        await application.updater.start_webhook(
+            listen="0.0.0.0",
+            port=PORT,
+            url_path="telegram",
+            webhook_url=webhook_url,
+            secret_token=WEBHOOK_SECRET or None,
+            drop_pending_updates=False,
+            allowed_updates=Update.ALL_TYPES,
+        )
+        # Note: if Render's health check hits /healthz directly, keep your Render
+        # Health Check Path set to /telegram (or switch to a Background Worker).
+        try:
+            while True:
+                await asyncio.sleep(3600)
+        finally:
+            await application.updater.stop()
+            await application.stop()
+            await application.shutdown()
+    else:
+        from health_server import start_health_server
+        server = start_health_server()
+        logger.warning("RENDER_EXTERNAL_URL is not set; starting long polling")
+        await application.initialize()
+        await application.start()
+        await application.updater.start_polling(drop_pending_updates=False, allowed_updates=Update.ALL_TYPES)
+        try:
+            while True:
+                await asyncio.sleep(3600)
+        finally:
+            await application.updater.stop()
+            await application.stop()
+            await application.shutdown()
+            server.shutdown()
+```[span_14](start_span)[span_14](end_span)[span_15](start_span)[span_15](end_span)
+
+### How to Deploy & Verify
+
+1. **Commit the updated `database.py`, `health_server.py`, and `bot_render.py`** to your repo (rename `bot_render (1).py` to `bot_render.py` so Render's `python bot_render.py` matches).
+2. **In Render Dashboard → Environment**, double-check `ADMIN_IDS` contains your numeric Telegram user ID (no typos/spaces), and set **Health Check Path** to `/telegram` if you keep it as a Web Service.
+3. **Deploy**, then send `/start` in a private chat and verify you get the menu without `RetryAfter` warnings in the logs.
+
+http://googleusercontent.com/lmdx_content/SuNTxFTGmCljNbFXXjTcDODyxRRqnvUnWAWRCUUCzgMhqBFkhSYQAOJsfbrUUzesVQJWimQWTbwBvmKMcEWhulAshwKAZlUwjgadGeadDxgMZoXekbpLjolTDeOBUZoWFzpDFibsoszWZcdPXuiZOMpkKMcPMEVNsOjjIdyqJcqXVVyqRrcHiwcVQVrUfokjTRZQCAoqyGRXLShDmbaFKmfkhgwdsOmyICOfiFQXoKqDazDSofSNuwEUQMcVblTQHxrsZvaqSpHqqBEvmTfRpAuDFjGBcMiDNatG5313610
